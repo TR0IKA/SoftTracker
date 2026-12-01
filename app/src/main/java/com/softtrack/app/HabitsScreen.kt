@@ -44,7 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.time.LocalDate
 
-private val filters = listOf("Все", "Полезные", "Наблюдения", "Избранные", "Архив")
+private val filters = listOf("Все", "Полезные", "Вредные", "Избранные", "Архив")
 private val sorts = listOf("По категории", "По названию", "По серии")
 
 @Composable
@@ -60,7 +60,7 @@ fun HabitsScreen(snap: Snapshot, today: LocalDate, p: Palette, a: Actions) {
     val shown = snap.habits.filter { h ->
         (if (filter == "Архив") h.archived else !h.archived) &&
             (filter != "Полезные" || h.isGood) &&
-            (filter != "Наблюдения" || !h.isGood) &&
+            (filter != "Вредные" || !h.isGood) &&
             (filter != "Избранные" || h.favorite) &&
             (cat.isEmpty() || h.category == cat) &&
             (q.isEmpty() || h.title.contains(q, ignoreCase = true) || h.note.contains(q, ignoreCase = true))
@@ -140,7 +140,7 @@ private fun HabitCard(h: Habit, snap: Snapshot, today: LocalDate, p: Palette, a:
         }
         if (h.note.isNotBlank()) Text(h.note, color = p.muted, fontSize = 13.sp, maxLines = 2, modifier = Modifier.padding(top = 6.dp), lineHeight = 18.sp)
         Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (h.isGood) scheduleText(snap.lastRuleInputs(h)) else "Наблюдение", color = p.ink, fontSize = 12.sp, modifier = Modifier.weight(1f))
+            Text(if (h.isGood) scheduleText(snap.lastRuleInputs(h)) else if (h.dailyLimit > 0) "Максимум ${h.dailyLimit} в день" else "Без лимита", color = p.ink, fontSize = 12.sp, modifier = Modifier.weight(1f))
             if (h.isGood && streak >= 2) {
                 Icon(Icons.Default.LocalFireDepartment, null, tint = p.accent, modifier = Modifier.size(14.dp))
                 Text("$streak", color = p.muted, fontSize = 12.sp, modifier = Modifier.padding(start = 3.dp, end = 10.dp))

@@ -126,7 +126,11 @@ fun HabitDetail(
                         Text(if (h.remindersOn) "Без напоминаний" else "Напоминания выключены", color = p.muted, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
                     }
                 } else {
-                    Text("Наблюдение: отмечай дни без события и дни с событием.", color = p.muted, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
+                    Text(
+                        if (h.dailyLimit > 0) "Вредная привычка: максимум ${h.dailyLimit} в день. Нажимай «+» каждый раз, когда это случилось."
+                        else "Вредная привычка без лимита: отмечай дни без события и дни с событием.",
+                        color = p.muted, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp)
+                    )
                 }
                 if (h.archived) Text("Привычка в архиве", color = p.accent, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
             }
@@ -152,8 +156,17 @@ fun HabitDetail(
                 }
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Tile(obs.first, "дней без события (30 дн.)", p, Modifier.weight(1f))
-                    Tile(obs.second, "дней с событием (30 дн.)", p, Modifier.weight(1f))
+                    Tile(obs.first, if (h.dailyLimit > 0) "дней в пределах нормы (30 дн.)" else "дней без события (30 дн.)", p, Modifier.weight(1f))
+                    Tile(obs.second, if (h.dailyLimit > 0) "дней сверх нормы (30 дн.)" else "дней с событием (30 дн.)", p, Modifier.weight(1f))
+                }
+                if (h.dailyLimit > 0 && !h.archived) {
+                    Panel(p, pad = 16.dp) {
+                        Text("Сегодня", color = p.muted, fontSize = 12.sp)
+                        Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(limitText(snap.count(h, today), h.dailyLimit), color = p.ink, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                            CountStepper(snap.count(h, today), h.dailyLimit, p) { a.setCount(h, today, it) }
+                        }
+                    }
                 }
             }
 
@@ -252,12 +265,13 @@ fun HabitEditor(
     var title by remember { mutableStateOf(existing?.title ?: template?.title ?: "") }
     var note by remember { mutableStateOf(existing?.note ?: "") }
     var category by remember { mutableStateOf(existing?.category ?: template?.category ?: categories.first()) }
-    var kind by remember { mutableStateOf(existing?.kind ?: "good") }
+    var kind by remember { mutableStateOf(existing?.kind ?: if (template?.bad == true) "bad" else "good") }
+    var limit by remember { mutableStateOf(existing?.dailyLimit ?: template?.limit ?: 0) }
     var favorite by remember { mutableStateOf(existing?.favorite ?: false) }
     var remindersOn by remember { mutableStateOf(existing?.remindersOn ?: true) }
     var goal by remember { mutableStateOf(existing?.weeklyGoal ?: template?.goal ?: 0) }
     var catMenu by remember { mutableStateOf(false) }
-    var icon by remember { mutableStateOf(existing?.icon ?: "") }
+    var icon by remember { mutableStateOf(existing?.icon ?: template?.icon ?: "") }
     var photo by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     val pickPhoto = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri: android.net.Uri? ->
         if (uri != null) {
@@ -299,7 +313,7 @@ fun HabitEditor(
                             id = existing?.id ?: 0, title = title.trim(), category = category, kind = kind, note = note.trim(),
                             favorite = favorite, archived = existing?.archived ?: false,
                             weeklyGoal = if (good) effGoal else 0, remindersOn = good && remindersOn,
-                            createdDay = existing?.createdDay ?: today, icon = icon
+                            createdDay = existing?.createdDay ?: today, icon = icon, dailyLimit = if (good) 0 else limit
                         ),
                         inputs,
                         photo
@@ -352,7 +366,7 @@ fun HabitEditor(
                 SectionLabel("Тип", p)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(selected = good, onClick = { kind = "good" }, label = { Text("Полезная") }, shape = p.shape(50.dp), colors = chipColors(p))
-                    FilterChip(selected = !good, onClick = { kind = "bad" }, label = { Text("Наблюдение") }, shape = p.shape(50.dp), colors = chipColors(p))
+                    FilterChip(selected = !good, onClick = { kind = "bad" }, label = { Text("Вредная") }, shape = p.shape(50.dp), colors = chipColors(p))
                 }
                 Spacer(Modifier.height(10.dp))
                 SectionLabel("Категория", p)
@@ -363,6 +377,18 @@ fun HabitEditor(
                     DropdownMenu(expanded = catMenu, onDismissRequest = { catMenu = false }) {
                         categories.forEach { c -> DropdownMenuItem(text = { Text(c) }, onClick = { category = c; catMenu = false }) }
                     }
+                }
+            }
+            if (!good) {
+                Panel(p) {
+                    SectionLabel("Максимум в день", p)
+                    Text(
+                        if (limit > 0) "Можно не больше $limit раз в день. Дальше счётчик покраснеет."
+                        else "Без лимита: просто отмечаешь дни с событием и без.",
+                        color = p.muted, fontSize = 13.sp, lineHeight = 18.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    CountStepper(limit, 0, p) { limit = it.coerceIn(0, 99) }
                 }
             }
             if (good) {

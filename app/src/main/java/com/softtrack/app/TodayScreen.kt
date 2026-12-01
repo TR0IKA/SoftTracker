@@ -90,9 +90,10 @@ fun TodayScreen(snap: Snapshot, today: LocalDate, p: Palette, a: Actions) {
             HabitRow(h, snap, today, p, a, Modifier.animateItem().then(if (i < 8) Modifier.appear(i + 1) else Modifier))
         }
         if (bad.isNotEmpty()) {
-            item(key = "badlabel") { SectionLabel("Наблюдения", p, Modifier.padding(top = 8.dp)) }
+            item(key = "badlabel") { SectionLabel("Вредные привычки", p, Modifier.padding(top = 8.dp)) }
             itemsIndexed(bad, key = { _, h -> "b${h.id}" }) { _, h ->
-                ObservationRow(h, snap.status(h, today), p) { a.setStatus(h, today, it) }
+                if (h.dailyLimit > 0) LimitRow(h, snap.count(h, today), p, { a.setCount(h, today, it) }, Modifier.animateItem())
+                else ObservationRow(h, snap.status(h, today), p) { a.setStatus(h, today, it) }
             }
         }
     }

@@ -10,8 +10,12 @@ class Snapshot(
     val habits: List<Habit>,
     private val rules: Map<Long, List<Rule>>,
     private val entries: Map<Long, Map<LocalDate, Int>>,
-    private val notes: Map<Long, Map<LocalDate, String>>
+    private val notes: Map<Long, Map<LocalDate, String>>,
+    private val counts: Map<Long, Map<LocalDate, Int>> = emptyMap()
 ) {
+    /** Сколько раз за день случилась вредная привычка (счётчик). */
+    fun count(h: Habit, d: LocalDate): Int = counts[h.id]?.get(d) ?: 0
+
     fun rulesOf(id: Long): List<Rule> = rules[id] ?: emptyList()
 
     fun activeRules(h: Habit, d: LocalDate): List<Rule> =

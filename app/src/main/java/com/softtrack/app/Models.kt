@@ -5,7 +5,7 @@ import java.util.Locale
 
 val categories = listOf(
     "Уход за собой", "Здоровье и сон", "Спорт и осанка", "Зубы и улыбка",
-    "Волосы и гигиена", "Стиль и внешний вид", "Саморазвитие", "Мои привычки"
+    "Волосы и гигиена", "Стиль и внешний вид", "Саморазвитие", "Мои привычки", "Вредные привычки"
 )
 
 val dayShort = listOf("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
@@ -26,7 +26,9 @@ data class Habit(
     val remindersOn: Boolean = true,
     val createdDay: LocalDate = LocalDate.now(),
     /** "" — без значка, эмодзи, либо "photo:<метка>" — своё фото в файле habit_<id>.jpg. */
-    val icon: String = ""
+    val icon: String = "",
+    /** Только для вредных привычек: максимум раз в день. 0 — без счётчика (просто дни с событием и без). */
+    val dailyLimit: Int = 0
 ) {
     val isGood: Boolean get() = kind == "good"
 }

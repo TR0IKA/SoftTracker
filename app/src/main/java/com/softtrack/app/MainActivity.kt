@@ -212,7 +212,8 @@ fun SoftTrackApp(db: HabitDb, prefs: SharedPreferences, resumeTick: Int) {
         open = { detailId = it },
         saveNote = { h, d, t -> db.setNote(h.id, d.toString(), t); version++ },
         toggleFavorite = { h -> db.setFavorite(h.id, !h.favorite); version++ },
-        openTemplates = { templatesOpen = true }
+        openTemplates = { templatesOpen = true },
+        setCount = { h, d, c -> db.setCount(h.id, d.toString(), c, h.dailyLimit); version++ }
     )
 
     val settingsState = SettingsState(
@@ -247,6 +248,16 @@ fun SoftTrackApp(db: HabitDb, prefs: SharedPreferences, resumeTick: Int) {
         onTestNotification = { Reminders.showTest(ctx) },
         onExport = { export.launch("SoftTrack-backup-${LocalDate.now()}.json") },
         onImport = { import.launch(arrayOf("application/json", "text/*")) },
+        onBattery = {
+            try {
+                ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).setData(Uri.parse("package:${ctx.packageName}")))
+            } catch (e: Exception) {
+                runCatching { ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+            }
+        },
+        onAppSettings = {
+            runCatching { ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).setData(Uri.parse("package:${ctx.packageName}"))) }
+        },
         onPickBg = { pickBg.launch("image/*") },
         onClearBg = { Imgs.delete(ctx, Imgs.BG); bgVersion++ },
         onBgDim = { bgDim = it; prefs.edit().putFloat("bg_dim", it).apply() },
@@ -410,13 +421,16 @@ fun SoftTrackApp(db: HabitDb, prefs: SharedPreferences, resumeTick: Int) {
                         onAdd = { list ->
                             list.forEach { t ->
                                 db.saveHabit(
-                                    Habit(title = t.title, category = t.category, weeklyGoal = t.goal, remindersOn = t.minutes >= 0, createdDay = today),
+                                    Habit(
+                                        title = t.title, category = t.category, kind = if (t.bad) "bad" else "good", weeklyGoal = t.goal,
+                                        remindersOn = !t.bad && t.minutes >= 0, createdDay = today, icon = t.icon, dailyLimit = t.limit
+                                    ),
                                     t.days.map { RuleInput(it, t.minutes) }, today
                                 )
                             }
                             templatesOpen = false
                             commit()
-                            if (list.any { it.minutes >= 0 }) askNotif()
+                            if (list.any { !it.bad && it.minutes >= 0 }) askNotif()
                             notice = "Добавлено привычек: ${list.size}"
                         },
                         onEdit = { t -> editTemplate = t; editId = null; editing = true },

@@ -168,6 +168,8 @@ private fun DayRow(h: Habit, d: LocalDate, today: LocalDate, snap: Snapshot, p: 
                     h.isGood && st == 1 -> "Выполнено"
                     h.isGood && d.isBefore(today) -> "Не выполнено"
                     h.isGood -> "Ожидает"
+                    h.dailyLimit > 0 && snap.count(h, d) > 0 -> limitText(snap.count(h, d), h.dailyLimit)
+                    h.dailyLimit > 0 -> "Не отмечено"
                     st == 1 -> "День без события"
                     st == -1 -> "Было событие"
                     else -> "Не отмечено"
@@ -179,6 +181,7 @@ private fun DayRow(h: Habit, d: LocalDate, today: LocalDate, snap: Snapshot, p: 
             }
             if (editable) {
                 if (h.isGood) CheckButton(st == 1, p, { a.setStatus(h, d, if (st == 1) 0 else 1) })
+                else if (h.dailyLimit > 0) CountStepper(snap.count(h, d), h.dailyLimit, p) { a.setCount(h, d, it) }
                 else Text(
                     if (st == 1) "без события" else if (st == -1) "событие" else "отметить", color = p.accent, fontSize = 12.sp,
                     modifier = Modifier.clickable { a.setStatus(h, d, if (st == null) 1 else if (st == 1) -1 else 0) }.padding(8.dp)

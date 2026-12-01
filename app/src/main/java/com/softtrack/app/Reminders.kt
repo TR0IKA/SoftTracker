@@ -21,9 +21,10 @@ import java.time.temporal.TemporalAdjusters
  * учитываются при каждом пересчёте (запуск, загрузка, смена времени/пояса, срабатывание).
  */
 object Reminders {
-    const val CHANNEL = "habit_reminders"
+    const val CHANNEL = "habit_reminders_v2"
     const val ACTION_REMIND = "com.softtrack.app.REMIND"
     const val ACTION_DONE = "com.softtrack.app.DONE"
+    const val ACTION_SNOOZE = "com.softtrack.app.SNOOZE"
     private const val PREFS = "settings"
 
     fun enabled(ctx: Context): Boolean = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("notify", true)
@@ -38,8 +39,10 @@ object Reminders {
 
     fun ensureChannel(ctx: Context) {
         if (Build.VERSION.SDK_INT >= 26) {
-            val ch = NotificationChannel(CHANNEL, "Напоминания о привычках", NotificationManager.IMPORTANCE_DEFAULT)
+            val ch = NotificationChannel(CHANNEL, "Напоминания о привычках", NotificationManager.IMPORTANCE_HIGH)
             ch.description = "Напоминания в выбранные дни и время"
+            ch.enableVibration(true)
+            ch.lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
             ctx.getSystemService(NotificationManager::class.java)?.createNotificationChannel(ch)
         }
     }
@@ -87,18 +90,33 @@ object Reminders {
                 if (pi != null) { am.cancel(pi); pi.cancel() }
             }
         }
-        val exact = canExact(app)
         for ((c, hd) in wanted) {
             val at = nextTrigger(hd.second, times[c] ?: 0).toInstant().toEpochMilli()
-            val pi = alarmIntent(app, hd.first, hd.second)
-            try {
-                if (exact) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-                else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-            } catch (e: SecurityException) {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-            }
+            setExactAlarm(app, am, at, alarmIntent(app, hd.first, hd.second))
         }
         prefs.edit().putStringSet("alarm_codes", wanted.keys.map { it.toString() }.toSet()).apply()
+    }
+
+    /**
+     * setAlarmClock срабатывает вовремя даже в Doze и на экономии энергии, не требует отдельного разрешения
+     * и не прерывается ограничением «раз в 9 минут» у обычных точных будильников.
+     */
+    private fun setExactAlarm(ctx: Context, am: AlarmManager, at: Long, pi: PendingIntent) {
+        try {
+            am.setAlarmClock(AlarmManager.AlarmClockInfo(at, openAppIntent(ctx)), pi)
+        } catch (e: SecurityException) {
+            try { am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi) } catch (e2: SecurityException) { }
+        }
+    }
+
+    /** Отложить напоминание: одноразовый будильник через 30 минут. */
+    fun snooze(ctx: Context, habitId: Long, minutes: Int = 30) {
+        val am = ctx.getSystemService(AlarmManager::class.java) ?: return
+        val i = Intent(ctx, ReminderReceiver::class.java).setAction(ACTION_REMIND)
+            .putExtra("habitId", habitId).putExtra("dow", 0).putExtra("snooze", true)
+        val pi = PendingIntent.getBroadcast(ctx, 400000 + habitId.toInt(), i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        setExactAlarm(ctx, am, System.currentTimeMillis() + minutes * 60_000L, pi)
+        NotificationManagerCompat.from(ctx).cancel(habitId.toInt())
     }
 
     private fun openAppIntent(ctx: Context): PendingIntent =
@@ -113,22 +131,28 @@ object Reminders {
             .setContentTitle(title)
             .setContentText(text)
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setAutoCancel(true)
             .setContentIntent(openAppIntent(ctx))
         if (habitId != null) {
             val done = Intent(ctx, ReminderReceiver::class.java).setAction(ACTION_DONE).putExtra("habitId", habitId)
             b.addAction(0, "Выполнено", PendingIntent.getBroadcast(ctx, 100000 + habitId.toInt(), done,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+            val snooze = Intent(ctx, ReminderReceiver::class.java).setAction(ACTION_SNOOZE).putExtra("habitId", habitId)
+            b.addAction(0, "Через 30 мин", PendingIntent.getBroadcast(ctx, 300000 + habitId.toInt(), snooze,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
         }
         try { NotificationManagerCompat.from(ctx).notify(id, b.build()) } catch (e: SecurityException) { }
     }
 
-    fun showReminder(ctx: Context, habitId: Long, dow: Int) {
+    fun showReminder(ctx: Context, habitId: Long, dow: Int, snoozed: Boolean = false) {
         if (!enabled(ctx)) return
         val snap = HabitDb.get(ctx).loadSnapshot()
         val h = snap.habits.firstOrNull { it.id == habitId } ?: return
         val today = LocalDate.now()
-        if (h.archived || !h.remindersOn || !snap.isScheduled(h, today) || today.dayOfWeek.value != dow) return
+        if (h.archived || !h.remindersOn || !snap.isScheduled(h, today) || (!snoozed && today.dayOfWeek.value != dow)) return
         if (snap.isDone(h, today)) return
         val m = snap.reminderMinutes(h, today)
         post(ctx, habitId.toInt(), h.title, if (m != null) "Запланировано на сегодня, ${fmtTime(m)}" else "Запланировано на сегодня", habitId)
@@ -142,9 +166,10 @@ class ReminderReceiver : BroadcastReceiver() {
         val id = intent.getLongExtra("habitId", -1L)
         when (intent.action) {
             Reminders.ACTION_REMIND -> {
-                if (id >= 0) Reminders.showReminder(ctx, id, intent.getIntExtra("dow", 0))
+                if (id >= 0) Reminders.showReminder(ctx, id, intent.getIntExtra("dow", 0), intent.getBooleanExtra("snooze", false))
                 Reminders.rescheduleAll(ctx)
             }
+            Reminders.ACTION_SNOOZE -> if (id >= 0) Reminders.snooze(ctx, id)
             Reminders.ACTION_DONE -> {
                 if (id >= 0) HabitDb.get(ctx).setStatus(id, LocalDate.now().toString(), 1)
                 NotificationManagerCompat.from(ctx).cancel(id.toInt())

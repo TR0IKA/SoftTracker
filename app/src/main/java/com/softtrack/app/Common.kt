@@ -30,7 +30,8 @@ class Actions(
     val open: (Long) -> Unit,
     val saveNote: (Habit, LocalDate, String) -> Unit,
     val toggleFavorite: (Habit) -> Unit,
-    val openTemplates: () -> Unit = {}
+    val openTemplates: () -> Unit = {},
+    val setCount: (Habit, LocalDate, Int) -> Unit = { _, _, _ -> }
 )
 
 @Composable

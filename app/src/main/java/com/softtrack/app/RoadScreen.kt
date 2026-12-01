@@ -1,10 +1,10 @@
 package com.softtrack.app
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -32,7 +32,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.MyLocation
@@ -49,8 +48,10 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -61,10 +62,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -85,7 +86,7 @@ import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.ceil
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
@@ -94,21 +95,23 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * «Путь»: бесконечное поле. Вперёд и назад по пути идут дни (назад — прошлые, вперёд — будущие),
- * вбок мир замкнут: уходишь влево или вправо и рано или поздно возвращаешься к задачам.
- * Невыполненная задача — маячок. Когда её отмечаешь, на её месте рождается своя, уникальная планета.
+ * «Путь» в настоящем 3D. Путь — лента, которая вьётся в пространстве (вбок и вверх-вниз), задачи лежат на ней по порядку.
+ * Камера идёт по ленте и свободно облетает её по кругу: тянешь по вертикали — идёшь по дням (назад прошлые, вперёд будущие),
+ * по горизонтали — крутишь камеру на 360°, щипок — ближе и дальше.
+ * Невыполненная задача — маячок. Когда её отмечаешь, на её месте рождается своя уникальная планета.
  */
-private const val STEP = 210f           // расстояние между задачами дня
+private const val STEP = 210f           // расстояние между задачами дня вдоль пути
 private const val GATE = 170f           // от отметки дня до первой задачи
-private const val CAM_K = 420f          // «высота» камеры
-private const val PERIOD = 1600f        // период замыкания мира по горизонтали
-private const val FAR = 3200f
+private const val LOOK = 240f           // камера смотрит на точку пути на столько впереди себя
+private const val PITCH = 0.42f         // наклон камеры вниз, рад
 private const val TAU = 6.2831855f
 private const val PAST = 60
 private const val FUTURE = 21
+private const val HALF_W = 46f          // половина ширины ленты
 
-private fun pathX(wy: Float): Float = 150f * sin(wy / 330f) + 60f * sin(wy / 137f + 1.3f)
-private fun wrapX(v: Float): Float = v - PERIOD * floor(v / PERIOD + 0.5f)
+private fun pathX(t: Float): Float = 150f * sin(t / 330f) + 60f * sin(t / 137f + 1.3f)
+private fun pathY(t: Float): Float = 70f * sin(t / 450f + 0.6f) + 25f * sin(t / 190f)
+private fun pathDX(t: Float): Float = 150f / 330f * cos(t / 330f) + 60f / 137f * cos(t / 137f + 1.3f)
 
 private class DayInfo(val date: LocalDate, val offset: Int, val startY: Float, val len: Float)
 private class Node(val key: String, val habit: Habit, val day: LocalDate, val wy: Float, val done: Boolean, val kind: Int, val pos: Int)
@@ -153,17 +156,96 @@ private fun dayLabel(d: LocalDate, today: LocalDate): String = when (ChronoUnit.
     else -> d.format(DateTimeFormatter.ofPattern("EEE, d MMM", Locale("ru")))
 }
 
-private class Star(val x: Float, val y: Float, val size: Float, val layer: Float, val tw: Float)
 
 private class Motion {
-    var vx = 0f
-    var vy = 0f
+    var vt = 0f
+    var vyaw = 0f
     var touching = false
     var lastMove = 0L
     var hasTarget = false
-    var tx = 0f
-    var ty = 0f
+    var tt = 0f
+    var tyaw = 0f
 }
+
+/** Камера: позиция, базис (вправо/вверх/вперёд) и параметры экрана. */
+private class Cam(
+    val px: Float, val py: Float, val pz: Float,
+    val rx: Float, val rz: Float,
+    val ux: Float, val uy: Float, val uz: Float,
+    val fx: Float, val fy: Float, val fz: Float,
+    val f: Float, val cx: Float, val cy: Float
+) {
+    /** out: [0]=x экрана, [1]=y экрана, [2]=глубина, [3]=масштаб px на единицу мира. */
+    fun project(x: Float, y: Float, z: Float, out: FloatArray): Boolean {
+        val dx = x - px
+        val dy = y - py
+        val dz = z - pz
+        val vz = dx * fx + dy * fy + dz * fz
+        if (vz < 25f) return false
+        val vx = dx * rx + dz * rz
+        val vy = dx * ux + dy * uy + dz * uz
+        val k = f / vz
+        out[0] = cx + vx * k
+        out[1] = cy - vy * k
+        out[2] = vz
+        out[3] = k
+        return true
+    }
+
+    /** Направление без смещения (небо): только поворот камеры. */
+    fun projectDir(dx: Float, dy: Float, dz: Float, out: FloatArray): Boolean {
+        val vz = dx * fx + dy * fy + dz * fz
+        if (vz < 0.05f) return false
+        val vx = dx * rx + dz * rz
+        val vy = dx * ux + dy * uy + dz * uz
+        out[0] = cx + vx / vz * f
+        out[1] = cy - vy / vz * f
+        out[2] = vz
+        return true
+    }
+}
+
+private fun makeCam(t: Float, yaw: Float, dist: Float, w: Float, h: Float): Cam {
+    val tt = t + LOOK
+    val tx = pathX(tt)
+    val ty = pathY(tt)
+    val a = atan2(pathDX(t), 1f) + yaw
+    val cp = cos(PITCH)
+    val sp = sin(PITCH)
+    val px = tx - sin(a) * dist * cp
+    val py = ty + dist * sp
+    val pz = tt - cos(a) * dist * cp
+    var fx = tx - px
+    var fy = ty - py
+    var fz = tt - pz
+    val fl = sqrt(fx * fx + fy * fy + fz * fz)
+    fx /= fl; fy /= fl; fz /= fl
+    var rx = fz
+    var rz = -fx
+    val rl = sqrt(rx * rx + rz * rz)
+    rx /= rl; rz /= rl
+    val ux = fy * rz
+    val uy = fz * rx - fx * rz
+    val uz = -fy * rx
+    return Cam(px, py, pz, rx, rz, ux, uy, uz, fx, fy, fz, w * 0.95f, w / 2f, h * 0.42f)
+}
+
+private fun litAt(stops: List<Stop>, t: Float): Boolean {
+    var lo = 0
+    var hi = stops.size - 1
+    var ans = -1
+    while (lo <= hi) {
+        val mid = (lo + hi) ushr 1
+        if (stops[mid].wy <= t) { ans = mid; lo = mid + 1 } else hi = mid - 1
+    }
+    return ans >= 0 && stops[ans].lit
+}
+
+private fun wrapRel(v: Float, period: Float): Float = v - period * floor(v / period + 0.5f)
+
+private class SkyStar(val dx: Float, val dy: Float, val dz: Float, val size: Float, val tw: Float, val warm: Float)
+private class Dust(val x: Float, val y: Float, val z: Float, val s: Float)
+private class NodeP(val n: Node, val sx: Float, val sy: Float, val vz: Float, val k: Float, val rw: Float, val spec: Spec)
 
 // ---------- уникальные планеты ----------
 
@@ -208,6 +290,9 @@ private fun specFor(seed: Long): Spec {
     )
 }
 
+
+private val ink0 = Color(0xFF080A1C)
+
 private fun DrawScope.sphere(c: Offset, r: Float, col: Color, lit: Float) {
     drawCircle(
         Brush.radialGradient(
@@ -218,10 +303,10 @@ private fun DrawScope.sphere(c: Offset, r: Float, col: Color, lit: Float) {
     )
 }
 
-private fun DrawScope.drawRing(c: Offset, r: Float, color: Color, back: Boolean, wide: Float = 1.75f) {
-    // эллипс кольца виден как половинки: задняя уходит за шар, передняя перед ним
+/** Кольцо лежит горизонтально в мире, поэтому его сплюснутость зависит только от высоты камеры (tilt). */
+private fun DrawScope.drawRing(c: Offset, r: Float, color: Color, back: Boolean, wide: Float, tilt: Float) {
     val rx = r * wide
-    val ry = r * 0.52f
+    val ry = r * wide * tilt
     val path = Path()
     val from = if (back) 180f else 0f
     var first = true
@@ -229,27 +314,30 @@ private fun DrawScope.drawRing(c: Offset, r: Float, color: Color, back: Boolean,
     while (a <= from + 180f) {
         val rad = a * PI.toFloat() / 180f
         val x = c.x + rx * cos(rad)
-        val y = c.y + ry * sin(rad) - r * 0.18f * cos(rad)
+        val y = c.y + ry * sin(rad)
         if (first) { path.moveTo(x, y); first = false } else path.lineTo(x, y)
         a += 6f
     }
-    drawPath(path, color.copy(alpha = if (back) 0.35f else 0.85f), style = Stroke(width = 2.2f * density, cap = StrokeCap.Round))
+    drawPath(path, color.copy(alpha = if (back) 0.35f else 0.85f), style = Stroke(width = 2f * density, cap = StrokeCap.Round))
 }
 
-private fun DrawScope.drawPlanet(c: Offset, r: Float, sp: Spec, ph: Float, glow: Color) {
+/** Планета в плоском «мультяшном» стиле: жёсткая тень, свет с направления солнца (lx, ly), особенности поверхности вращаются. */
+private fun DrawScope.drawPlanet(c: Offset, r: Float, sp: Spec, ph: Float, glow: Color, lx: Float, ly: Float, tilt: Float) {
     val rot = ph * TAU * sp.rotSpeed
-    drawCircle(Brush.radialGradient(listOf(glow.copy(alpha = 0.32f), Color.Transparent), center = c, radius = r * 2.6f), radius = r * 2.6f, center = c)
-    if (sp.ring) drawRing(c, r, sp.ringColor, back = true, wide = 1.9f)
-    sphere(c, r, sp.c1, 0.35f)
+    drawCircle(Brush.radialGradient(listOf(glow.copy(alpha = 0.28f), Color.Transparent), center = c, radius = r * 2.6f), radius = r * 2.6f, center = c)
+    if (sp.ring) drawRing(c, r, sp.ringColor, back = true, wide = 1.9f, tilt = tilt)
+    drawCircle(lerp(sp.c1, ink0, 0.58f), r, c)
     val circle = Path().apply { addOval(Rect(c.x - r, c.y - r, c.x + r, c.y + r)) }
+    val litC = Offset(c.x + lx * r * 0.32f, c.y + ly * r * 0.32f)
     clipPath(circle) {
+        drawCircle(sp.c1, r * 1.02f, litC)
         when (sp.type) {
             0, 5 -> for (f in sp.feats) {
                 val y = c.y + f.lat * r
                 val hh = f.size * r
-                drawRect(sp.c2.copy(alpha = if (f.k == 0) 0.5f else 0.3f), Offset(c.x - r, y - hh / 2f), Size(2f * r, hh))
+                drawRect(sp.c2.copy(alpha = if (f.k == 0) 0.55f else 0.32f), Offset(c.x - r, y - hh / 2f), Size(2f * r, hh))
                 val bx = c.x + sin(rot * 1.3f + f.lat * 5f) * r * 0.55f
-                drawOval(sp.c3.copy(alpha = 0.22f), Offset(bx - r * 0.4f, y - hh * 0.3f), Size(r * 0.8f, hh * 0.6f))
+                drawOval(sp.c3.copy(alpha = 0.25f), Offset(bx - r * 0.4f, y - hh * 0.3f), Size(r * 0.8f, hh * 0.6f))
             }
             else -> for (f in sp.feats) {
                 val ang = f.lon + rot
@@ -261,19 +349,19 @@ private fun DrawScope.drawPlanet(c: Offset, r: Float, sp: Spec, ph: Float, glow:
                 val fr = f.size * r * sc
                 when (sp.type) {
                     1 -> {
-                        drawCircle(sp.c2.copy(alpha = 0.55f), fr, Offset(x, y))
+                        drawCircle(sp.c2.copy(alpha = 0.6f), fr, Offset(x, y))
                         drawCircle(sp.c3.copy(alpha = 0.3f), fr, Offset(x - fr * 0.1f, y - fr * 0.1f), style = Stroke(1.1f * density))
                     }
                     2 -> {
                         val a2 = f.k * 1.05f
                         val len = fr * 1.8f
-                        drawLine(sp.c2.copy(alpha = 0.6f), Offset(x, y), Offset(x + cos(a2) * len, y + sin(a2) * len), strokeWidth = 1.3f * density)
+                        drawLine(sp.c2.copy(alpha = 0.65f), Offset(x, y), Offset(x + cos(a2) * len, y + sin(a2) * len), strokeWidth = 1.3f * density)
                     }
                     3 -> {
                         if (f.k == 0) {
                             drawOval(sp.c2.copy(alpha = 0.92f), Offset(x - fr, y - fr * 0.7f), Size(fr * 2f, fr * 1.4f))
                         } else {
-                            drawOval(Color.White.copy(alpha = 0.4f), Offset(x - fr * 1.3f, y - fr * 0.3f), Size(fr * 2.6f, fr * 0.6f))
+                            drawOval(Color.White.copy(alpha = 0.42f), Offset(x - fr * 1.3f, y - fr * 0.3f), Size(fr * 2.6f, fr * 0.6f))
                         }
                     }
                     else -> {
@@ -287,17 +375,16 @@ private fun DrawScope.drawPlanet(c: Offset, r: Float, sp: Spec, ph: Float, glow:
             }
         }
         if (sp.type == 2) drawCircle(Color.White.copy(alpha = 0.55f), r * 0.5f, Offset(c.x, c.y - r * 0.98f))
-        // тень с обратной стороны даёт объём
-        drawCircle(
-            Brush.radialGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.62f)), center = Offset(c.x - r * 0.45f, c.y - r * 0.45f), radius = r * 1.9f),
-            radius = r, center = c
-        )
+        // вторая ступень тени поверх деталей: всё, что вне освещённого круга, темнее
+        val lit = Path().apply { addOval(Rect(litC.x - r * 1.02f, litC.y - r * 1.02f, litC.x + r * 1.02f, litC.y + r * 1.02f)) }
+        clipPath(lit, ClipOp.Difference) { drawCircle(ink0.copy(alpha = 0.55f), r * 1.1f, c) }
+        drawCircle(Color.White.copy(alpha = 0.2f), r * 0.36f, Offset(c.x + lx * r * 0.5f, c.y + ly * r * 0.5f))
     }
     drawCircle(lerp(sp.c3, Color.White, 0.3f).copy(alpha = 0.45f), radius = r, center = c, style = Stroke(1.3f * density))
-    if (sp.ring) drawRing(c, r, sp.ringColor, back = false, wide = 1.9f)
+    if (sp.ring) drawRing(c, r, sp.ringColor, back = false, wide = 1.9f, tilt = tilt)
     for (i in 0 until sp.moons) {
         val ang = ph * TAU * (1.4f + i * 0.7f) + i * 2.1f
-        val mc = Offset(c.x + cos(ang) * r * (1.9f + i * 0.4f), c.y + sin(ang) * r * (0.55f + 0.12f * i))
+        val mc = Offset(c.x + cos(ang) * r * (1.9f + i * 0.4f), c.y + sin(ang) * r * tilt * (1.9f + i * 0.4f))
         val front = sin(ang) >= 0f
         drawCircle(Color(0xFFD7DAE4).copy(alpha = if (front) 0.95f else 0.5f), radius = r * (0.13f + 0.03f * i), center = mc)
     }
@@ -327,6 +414,7 @@ private fun DrawScope.drawBeacon(c: Offset, r: Float, kind: Int, col: Color, ph:
     }
 }
 
+
 // ---------- экран ----------
 
 @Composable
@@ -337,31 +425,35 @@ fun RoadScreen(
     val density = LocalDensity.current.density
     val world = remember(snap, today) { buildWorld(snap, today) }
     val todayNodes = world.nodes.filter { it.kind == 0 }
+    val scope = rememberCoroutineScope()
 
     var w by remember { mutableFloatStateOf(1f) }
     var h by remember { mutableFloatStateOf(1f) }
-    var camX by remember { mutableFloatStateOf(0f) }
-    var camY by remember { mutableFloatStateOf(0f) }
-    var zoom by remember { mutableFloatStateOf(1f) }
+    var camT by remember { mutableFloatStateOf(0f) }
+    var yaw by remember { mutableFloatStateOf(0f) }
+    var dist by remember { mutableFloatStateOf(560f) }
     val m = remember { Motion() }
 
-    fun normX() {
-        if (camX > PERIOD / 2f) camX -= PERIOD else if (camX < -PERIOD / 2f) camX += PERIOD
-    }
-    fun focusOnToday() {
+    fun focusOnToday(smooth: Boolean) {
         val n = todayNodes.firstOrNull { !it.done } ?: todayNodes.lastOrNull()
-        val wy = n?.wy ?: 0f
-        camY = (wy - 150f).coerceIn(world.minY, world.maxY)
-        camX = pathX(wy) * 0.8f
+        val t = ((n?.wy ?: 0f) - LOOK).coerceIn(world.minY, world.maxY)
+        if (smooth) {
+            m.tt = t
+            m.tyaw = TAU * (yaw / TAU).roundToInt()
+            m.hasTarget = true
+        } else {
+            camT = t
+            yaw = 0f
+        }
     }
-    LaunchedEffect(world.nodes.size, today) { focusOnToday() }
+    LaunchedEffect(world.nodes.size, today) { focusOnToday(false) }
 
-    // выбор планеты: камера плавно подъезжает к ней
+    // выбор задачи: камера плавно подъезжает к ней
     LaunchedEffect(selected) {
         val n = world.nodes.firstOrNull { it.key == selected }
         if (n != null) {
-            m.tx = camX + wrapX(pathX(n.wy) * 0.9f - camX)
-            m.ty = (n.wy - 150f).coerceIn(world.minY, world.maxY)
+            m.tt = (n.wy - LOOK).coerceIn(world.minY, world.maxY)
+            m.tyaw = yaw
             m.hasTarget = true
         }
     }
@@ -375,23 +467,21 @@ fun RoadScreen(
             last = now
             val nowMs = System.nanoTime() / 1_000_000L
             if (m.touching) {
-                if (nowMs - m.lastMove > 90L) { m.vx = 0f; m.vy = 0f }
+                if (nowMs - m.lastMove > 90L) { m.vt = 0f; m.vyaw = 0f }
             } else if (m.hasTarget) {
-                val k = 1f - exp(-dt * 7f)
-                camX += (m.tx - camX) * k
-                camY += (m.ty - camY) * k
-                normX()
-                if (abs(m.tx - camX) < 1.5f && abs(m.ty - camY) < 1.5f) m.hasTarget = false
-            } else if (abs(m.vx) + abs(m.vy) > 12f) {
-                camX -= m.vx * 0.6f * dt / zoom
-                normX()
-                camY = (camY + m.vy * 0.6f * dt * CAM_K / (h * 0.57f)).coerceIn(world.minY, world.maxY)
+                val k = 1f - exp(-dt * 6f)
+                camT += (m.tt - camT) * k
+                yaw += (m.tyaw - yaw) * k
+                if (abs(m.tt - camT) < 1.5f && abs(m.tyaw - yaw) < 0.01f) m.hasTarget = false
+            } else if (abs(m.vt) + abs(m.vyaw) * 200f > 12f) {
+                camT = (camT + m.vt * 0.6f * dt).coerceIn(world.minY, world.maxY)
+                yaw += m.vyaw * 0.6f * dt
                 val decay = exp(-dt * 4.5f)
-                m.vx *= decay
-                m.vy *= decay
+                m.vt *= decay
+                m.vyaw *= decay
             } else {
-                m.vx = 0f
-                m.vy = 0f
+                m.vt = 0f
+                m.vyaw = 0f
             }
         }
     }
@@ -403,42 +493,91 @@ fun RoadScreen(
         remember { mutableStateOf(0.25f) }
     }
 
-    val stars = remember {
+    val sky = remember {
         val r = java.util.Random(11L)
-        List(220) { Star(r.nextFloat(), r.nextFloat(), r.nextFloat(), 0.15f + r.nextFloat() * 0.85f, r.nextFloat()) }
+        List(320) {
+            var x = r.nextGaussian().toFloat(); var y = r.nextGaussian().toFloat(); var z = r.nextGaussian().toFloat()
+            val l = sqrt(x * x + y * y + z * z).coerceAtLeast(0.01f)
+            x /= l; y /= l; z /= l
+            SkyStar(x, y, z, r.nextFloat(), r.nextFloat(), r.nextFloat())
+        }
+    }
+    val dust = remember {
+        val r = java.util.Random(23L)
+        List(90) { Dust((r.nextFloat() - 0.5f) * 1800f, (r.nextFloat() - 0.5f) * 1000f, r.nextFloat() * 2400f, r.nextFloat()) }
     }
 
-    // перспектива: s = 1 на дистанции 0 от камеры, дальше уменьшается к горизонту
-    fun scaleAt(wy: Float): Float {
-        val den = (wy - camY) + CAM_K
-        return if (den < 40f) -1f else CAM_K / den
+    // общая камера на этот кадр: плавное покачивание даёт ощущение жизни
+    val camS by remember(world) {
+        derivedStateOf {
+            val sway = if (fx.level > 0) 0.035f * sin(TAU * phaseState.value) else 0f
+            makeCam(camT, yaw + sway, dist, w, h)
+        }
     }
-    fun sxRaw(wx: Float, s: Float): Float = w / 2f + (wx - camX) * s * zoom
-    fun sxWrap(wx: Float, s: Float): Float = w / 2f + wrapX(wx - camX) * s * zoom
-    fun sy(s: Float): Float {
-        val horizon = h * 0.13f
-        val base = h * 0.70f
-        return horizon + (base - horizon) * s
+
+    // анимации рождения планет и вспышки: живут отдельно от композиции
+    val spawn = remember { mutableStateMapOf<String, Float>() }
+    val burst = remember { mutableStateMapOf<String, Float>() }
+    val prevDone = remember { HashMap<String, Boolean>() }
+    LaunchedEffect(world) {
+        for (n in world.nodes) {
+            val was = prevDone[n.key]
+            if (was != null && n.done && !was) {
+                val key = n.key
+                scope.launch { animate(0f, 1f, animationSpec = spring(dampingRatio = 0.4f, stiffness = 140f)) { v, _ -> spawn[key] = v } }
+                scope.launch {
+                    animate(0f, 1f, animationSpec = tween(1000, easing = FastOutSlowInEasing)) { v, _ -> burst[key] = v }
+                    burst.remove(key)
+                }
+            } else if (was != null && !n.done && was) {
+                spawn[n.key] = 0f
+            }
+            prevDone[n.key] = n.done
+        }
     }
 
     val visibleNodes by remember(world) {
-        derivedStateOf { world.nodes.filter { it.wy > camY - CAM_K * 0.75f && it.wy < camY + 2300f }.sortedByDescending { it.wy } }
+        derivedStateOf { world.nodes.filter { it.wy > camT - 1500f && it.wy < camT + 2300f } }
     }
     val visibleDays by remember(world) {
-        derivedStateOf { world.days.filter { it.startY > camY - CAM_K * 0.75f && it.startY < camY + 2300f }.sortedByDescending { it.startY } }
+        derivedStateOf { world.days.filter { it.startY > camT - 1500f && it.startY < camT + 2300f } }
+    }
+    val labelNodes by remember(world) {
+        derivedStateOf { world.nodes.filter { abs(it.wy - (camT + LOOK)) < 900f }.sortedBy { abs(it.wy - (camT + LOOK)) }.take(10) }
     }
     val chipText by remember(world) {
         derivedStateOf {
-            val d = world.days.lastOrNull { it.startY <= camY + 200f } ?: world.days.first()
+            val d = world.days.lastOrNull { it.startY <= camT + LOOK + 100f } ?: world.days.first()
             val ns = world.nodes.filter { it.day == d.date }
             val label = dayLabel(d.date, today)
             if (ns.isEmpty()) "$label · задач нет" else "$label · ${ns.count { it.done }} из ${ns.size}"
         }
     }
 
+    val specs = remember(world) { HashMap<String, Spec>() }
+    fun specOf(n: Node): Spec = specs.getOrPut(n.key) { specFor(n.habit.id * 100003L + n.day.toEpochDay()) }
+
     val shown = remember { mutableStateOf<Node?>(null) }
     val selNode = world.nodes.firstOrNull { it.key == selected }
     if (selNode != null) shown.value = selNode
+
+    // положение задачи в мире: на ленте, чуть выше неё
+    fun nodeWorld(n: Node, ph: Float, rw: Float): FloatArray {
+        val bob = sin(TAU * ph * 2f + n.pos * 1.7f) * 4f
+        return floatArrayOf(pathX(n.wy), pathY(n.wy) + rw * 1.3f + 8f + bob, n.wy)
+    }
+    fun projectNodes(cam: Cam, ph: Float): List<NodeP> {
+        val out = FloatArray(4)
+        val res = ArrayList<NodeP>()
+        for (n in visibleNodes) {
+            val sp = specOf(n)
+            val rw = if (n.done || (spawn[n.key] ?: 0f) > 0.02f) 15f + sp.radius * 55f else 11f
+            val pos = nodeWorld(n, ph, rw)
+            if (cam.project(pos[0], pos[1], pos[2], out)) res.add(NodeP(n, out[0], out[1], out[2], out[3], rw, sp))
+        }
+        res.sortByDescending { it.vz }
+        return res
+    }
 
     Box(
         Modifier.fillMaxSize().clipToBounds()
@@ -459,52 +598,240 @@ fun RoadScreen(
                     val nowMs = System.nanoTime() / 1_000_000L
                     val dt = (nowMs - m.lastMove).coerceIn(8L, 100L) / 1000f
                     m.lastMove = nowMs
-                    m.vx = m.vx * 0.55f + (pan.x / dt) * 0.45f
-                    m.vy = m.vy * 0.55f + (pan.y / dt) * 0.45f
-                    camX -= pan.x / zoom
-                    normX()
-                    camY = (camY + pan.y * CAM_K / (h * 0.57f)).coerceIn(world.minY, world.maxY)
-                    zoom = (zoom * zoomChange).coerceIn(0.7f, 1.7f)
+                    val dT = pan.y * 0.9f * (dist / 560f)
+                    val dY = -pan.x * 0.0055f
+                    m.vt = m.vt * 0.55f + (dT / dt) * 0.45f
+                    m.vyaw = m.vyaw * 0.55f + (dY / dt) * 0.45f
+                    camT = (camT + dT).coerceIn(world.minY, world.maxY)
+                    yaw += dY
+                    dist = (dist / zoomChange).coerceIn(300f, 950f)
                 }
             }
-            .pointerInput(Unit) { detectTapGestures { onSelect(null) } }
+            .pointerInput(world) {
+                detectTapGestures { off ->
+                    val cam = camS
+                    var best: NodeP? = null
+                    for (np in projectNodes(cam, phaseState.value)) {
+                        val dx = np.sx - off.x
+                        val dy = np.sy - off.y
+                        val rad = maxOf(np.rw * np.k * 1.5f, 34f * density)
+                        if (dx * dx + dy * dy <= rad * rad && (best == null || np.vz < best.vz)) best = np
+                    }
+                    val b = best
+                    if (b == null) onSelect(null) else onSelect(if (selected == b.n.key) null else b.n.key)
+                }
+            }
     ) {
         Canvas(Modifier.fillMaxSize()) {
+            val cam = camS
             val ph = phaseState.value
-            drawSpace(stars, camX, camY, ph, p, size.width, size.height, density)
-            drawFloor(p, camX, camY, { v -> scaleAt(v) }, { x, s -> sxRaw(x, s) }, { s -> sy(s) }, size.width, size.height, zoom, density)
-            drawTrail(p, world.stops, camY, { v -> scaleAt(v) }, { x, s -> sxWrap(x, s) }, { s -> sy(s) }, size.height, density, ph, fx.level > 0)
-            for (d in visibleDays) {
-                val s = scaleAt(d.startY)
-                if (s > 0.05f) {
-                    val c = Offset(sxWrap(pathX(d.startY), s), sy(s))
-                    val hw = 90f * s * zoom
-                    val al = (0.15f + 0.5f * s.coerceIn(0f, 1f)) * (if (d.offset == 0) 1.4f else 1f)
-                    val col = p.road ?: p.accent
-                    drawLine(col.copy(alpha = al.coerceAtMost(0.9f)), Offset(c.x - hw, c.y), Offset(c.x + hw, c.y), strokeWidth = 1.6f * density, cap = StrokeCap.Round)
-                    drawCircle(col.copy(alpha = al.coerceAtMost(0.9f)), 3f * density * s.coerceIn(0.4f, 1.3f), Offset(c.x - hw, c.y))
-                    drawCircle(col.copy(alpha = al.coerceAtMost(0.9f)), 3f * density * s.coerceIn(0.4f, 1.3f), Offset(c.x + hw, c.y))
+            val out = FloatArray(4)
+            val accent = p.road ?: p.accent
+            val tint = p.stars ?: Color.White
+
+            // небо: туманности и звёзды на бесконечности, поворачиваются вместе с камерой
+            val nebula = p.bgPlanet ?: p.accent
+            val nebDirs = listOf(
+                floatArrayOf(0.6f, 0.25f, 0.75f), floatArrayOf(-0.75f, 0.2f, 0.6f), floatArrayOf(0.1f, 0.7f, -0.7f),
+                floatArrayOf(-0.5f, -0.3f, -0.8f), floatArrayOf(0.85f, -0.2f, -0.5f), floatArrayOf(-0.1f, 0.95f, 0.3f)
+            )
+            val nebCols = listOf(nebula, lerp(nebula, Color(0xFFB03F90), 0.5f), Color(0xFF2A4BA0), Color(0xFF2A8A8A), lerp(nebula, Color.White, 0.2f), Color(0xFF5A3A9A))
+            for (i in nebDirs.indices) {
+                val d = nebDirs[i]
+                val l = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+                if (cam.projectDir(d[0] / l, d[1] / l, d[2] / l, out)) {
+                    val c = Offset(out[0], out[1])
+                    val rad = size.width * 0.8f
+                    drawCircle(Brush.radialGradient(listOf(nebCols[i].copy(alpha = 0.16f), Color.Transparent), center = c, radius = rad), radius = rad, center = c)
                 }
+            }
+            for (s in sky) {
+                if (cam.projectDir(s.dx, s.dy, s.dz, out)) {
+                    val tw = 0.5f + 0.5f * abs(sin(TAU * (ph * 2f + s.tw)))
+                    val c = Offset(out[0], out[1])
+                    if (c.x < -20f || c.x > size.width + 20f || c.y < -20f || c.y > size.height + 20f) continue
+                    val col = lerp(tint, Color(0xFFFFE2B8), s.warm * 0.5f)
+                    if (s.size > 0.92f) drawStar(c, (3f + s.size * 3f) * density, 0.4f + 0.5f * tw, col)
+                    else drawCircle(col.copy(alpha = (0.25f + 0.55f * s.size) * (0.5f + 0.5f * tw)), radius = (0.5f + s.size * 1.1f) * density, center = c)
+                }
+            }
+            // комета раз в несколько секунд
+            val ct = (ph * 2f) % 1f
+            if (ct in 0.6f..0.74f) {
+                val u = (ct - 0.6f) / 0.14f
+                val head = Offset(size.width * (0.95f - 0.65f * u), size.height * (0.08f + 0.28f * u))
+                val tail = Offset(head.x + size.width * 0.2f, head.y - size.height * 0.05f)
+                drawLine(Brush.linearGradient(listOf(tint.copy(alpha = 0.9f * (1f - u)), Color.Transparent), start = head, end = tail), head, tail, strokeWidth = 2f * density, cap = StrokeCap.Round)
+                drawCircle(tint.copy(alpha = 1f - u), radius = 2.2f * density, center = head)
+            }
+
+            // лента пути в перспективе
+            val t0 = (camT - 1400f).coerceAtLeast(world.minY - 200f)
+            val t1 = minOf(camT + 2200f, world.maxY + 200f)
+            val n = ((t1 - t0) / 40f).toInt() + 1
+            val lx = FloatArray(n); val ly = FloatArray(n); val rx = FloatArray(n); val ry = FloatArray(n)
+            val dep = FloatArray(n); val kk = FloatArray(n); val ok = BooleanArray(n); val lit = BooleanArray(n)
+            val surface = lerp(p.panel2, accent, 0.12f)
+            for (i in 0 until n) {
+                val t = t0 + i * 40f
+                val x = pathX(t); val y = pathY(t)
+                val dx = pathDX(t)
+                val nl = sqrt(1f + dx * dx)
+                val nx = 1f / nl; val nz = -dx / nl
+                var good = cam.project(x - nx * HALF_W, y, t - nz * HALF_W, out)
+                lx[i] = out[0]; ly[i] = out[1]
+                val d1 = out[2]; val k1 = out[3]
+                good = good && cam.project(x + nx * HALF_W, y, t + nz * HALF_W, out)
+                rx[i] = out[0]; ry[i] = out[1]
+                dep[i] = (d1 + out[2]) / 2f; kk[i] = (k1 + out[3]) / 2f
+                ok[i] = good
+                lit[i] = litAt(world.stops, t)
+            }
+            val order = (0 until n - 1).filter { ok[it] && ok[it + 1] }.sortedByDescending { dep[it] }
+            for (i in order) {
+                val fog = (1.15f - dep[i] / 3400f).coerceIn(0.08f, 1f)
+                val quad = Path()
+                quad.moveTo(lx[i], ly[i]); quad.lineTo(lx[i + 1], ly[i + 1]); quad.lineTo(rx[i + 1], ry[i + 1]); quad.lineTo(rx[i], ry[i]); quad.close()
+                drawPath(quad, surface.copy(alpha = 0.34f * fog))
+                if (i % 3 == 0) drawLine(accent.copy(alpha = 0.16f * fog), Offset(lx[i], ly[i]), Offset(rx[i], ry[i]), strokeWidth = 1.1f * density)
+                val wEdge = (2.4f * kk[i]).coerceIn(1f * density, 4.5f * density)
+                val ea = (if (lit[i]) 0.95f else 0.38f) * fog
+                if (lit[i]) {
+                    drawLine(accent.copy(alpha = 0.14f * fog), Offset(lx[i], ly[i]), Offset(lx[i + 1], ly[i + 1]), strokeWidth = wEdge * 3.2f, cap = StrokeCap.Round)
+                    drawLine(accent.copy(alpha = 0.14f * fog), Offset(rx[i], ry[i]), Offset(rx[i + 1], ry[i + 1]), strokeWidth = wEdge * 3.2f, cap = StrokeCap.Round)
+                }
+                drawLine(accent.copy(alpha = ea), Offset(lx[i], ly[i]), Offset(lx[i + 1], ly[i + 1]), strokeWidth = wEdge, cap = StrokeCap.Round)
+                drawLine(accent.copy(alpha = ea), Offset(rx[i], ry[i]), Offset(rx[i + 1], ry[i + 1]), strokeWidth = wEdge, cap = StrokeCap.Round)
+            }
+            // огоньки бегут по осевой линии
+            if (fx.level > 0) {
+                var i = 0
+                while (i < n) {
+                    if (ok[i] && lit[i]) {
+                        val fl = 0.5f + 0.5f * sin(TAU * (ph * 3f - (t0 + i * 40f) / 220f))
+                        val cx = (lx[i] + rx[i]) / 2f
+                        val cy = (ly[i] + ry[i]) / 2f
+                        drawCircle(accent.copy(alpha = 0.7f * fl * (1.15f - dep[i] / 3400f).coerceIn(0.08f, 1f)), radius = (1.4f * kk[i]).coerceIn(0.8f * density, 3.5f * density), center = Offset(cx, cy))
+                    }
+                    i += 2
+                }
+            }
+
+            // кольца-отметки дней: поперёк пути
+            for (d in visibleDays) {
+                val t = d.startY
+                val x = pathX(t); val y = pathY(t)
+                val dx = pathDX(t)
+                val nl = sqrt(1f + dx * dx)
+                val nx = 1f / nl; val nz = -dx / nl
+                val rr = 100f
+                val ring = Path()
+                var first = true
+                var any = false
+                var avgD = 0f
+                for (s in 0..36) {
+                    val a = s * TAU / 36f
+                    val ox = nx * cos(a) * rr
+                    val oz = nz * cos(a) * rr
+                    val oy = sin(a) * rr
+                    if (cam.project(x + ox, y + oy + rr * 0.1f, t + oz, out)) {
+                        if (first) { ring.moveTo(out[0], out[1]); first = false } else ring.lineTo(out[0], out[1])
+                        any = true
+                        avgD += out[2]
+                    } else first = true
+                }
+                if (any) {
+                    val fog = (1.15f - (avgD / 37f) / 3400f).coerceIn(0.08f, 1f)
+                    val today0 = d.offset == 0
+                    drawPath(ring, accent.copy(alpha = (if (today0) 0.85f else 0.35f) * fog), style = Stroke(width = (if (today0) 2.6f else 1.4f) * density))
+                }
+            }
+
+            // пыль рядом с камерой: параллакс и ощущение скорости
+            for (ds in dust) {
+                val x = cam.px + wrapRel(ds.x - cam.px, 1800f)
+                val y = cam.py + wrapRel(ds.y + 100f - cam.py, 1000f)
+                val z = cam.pz + wrapRel(ds.z - cam.pz, 2400f)
+                if (cam.project(x, y, z, out) && out[2] > 90f) {
+                    val a2 = (0.1f + 0.35f * ds.s) * (1f - (out[2] / 2400f).coerceIn(0f, 0.9f))
+                    drawCircle(tint.copy(alpha = a2), radius = (0.7f * out[3]).coerceIn(0.5f * density, 2.4f * density), center = Offset(out[0], out[1]))
+                }
+            }
+
+            // задачи: дальние первыми
+            val lightW = floatArrayOf(-0.45f, 0.8f, -0.4f)
+            val ll = sqrt(lightW[0] * lightW[0] + lightW[1] * lightW[1] + lightW[2] * lightW[2])
+            val lvx = (lightW[0] * cam.rx + lightW[2] * cam.rz) / ll
+            val lvy = -(lightW[0] * cam.ux + lightW[1] * cam.uy + lightW[2] * cam.uz) / ll
+            val tilt = (0.12f + 0.88f * abs(cam.fy)).coerceIn(0.12f, 0.8f)
+            for (np in projectNodes(cam, ph)) {
+                val n0 = np.n
+                val spw = spawn[n0.key] ?: (if (n0.done) 1f else 0f)
+                val fog = (1.2f - np.vz / 3300f).coerceIn(0.12f, 1f)
+                val c = Offset(np.sx, np.sy)
+                val kpx = np.k
+                // нить от ленты к планете
+                if (cam.project(pathX(n0.wy), pathY(n0.wy), n0.wy, out)) {
+                    drawLine(accent.copy(alpha = 0.22f * fog), Offset(out[0], out[1]), Offset(c.x, c.y + np.rw * kpx * 0.9f), strokeWidth = 1f * density)
+                }
+                if (spw < 0.98f) drawBeacon(c, np.rw * kpx, n0.kind, p.planetTodo ?: p.accent, ph, (1f - spw) * fog, n0.pos)
+                if (spw > 0.02f) {
+                    val r = np.rw * kpx * spw
+                    val glow = p.planetDone ?: lerp(np.spec.c3, np.spec.c1, 0.4f)
+                    drawPlanet(c, r, np.spec, ph, glow.copy(alpha = fog), lvx, lvy, tilt)
+                }
+                val b = burst[n0.key] ?: 0f
+                if (b > 0f && b < 1f) {
+                    val glow = p.planetDone ?: np.spec.c3
+                    drawCircle(glow.copy(alpha = (1f - b) * 0.7f), radius = np.rw * kpx * (1.2f + 3f * b), center = c, style = Stroke(2.2f * density))
+                    for (kx in 0 until 8) {
+                        val ang = (kx * 45f + 10f) * PI.toFloat() / 180f
+                        val dd = np.rw * kpx * (1.6f + 2.6f * b)
+                        drawStar(Offset(c.x + cos(ang) * dd, c.y + sin(ang) * dd), 4.5f * density * (1f - 0.5f * b), 1f - b, glow)
+                    }
+                }
+                if (selected == n0.key) drawCircle(p.ink.copy(alpha = 0.85f), radius = np.rw * kpx * 1.6f, center = c, style = Stroke(1.4f * density))
             }
         }
 
-        // отметки дней
+        // подписи ближайших задач и дней
+        for (n0 in labelNodes) {
+            key(n0.key) {
+                val tmp = remember { FloatArray(4) }
+                Box(
+                    Modifier
+                        .offset {
+                            val c = camS
+                            val sp = specOf(n0)
+                            val rw = if (n0.done) 15f + sp.radius * 55f else 11f
+                            if (c.project(pathX(n0.wy), pathY(n0.wy) + rw * 1.3f + 8f, n0.wy, tmp)) {
+                                IntOffset((tmp[0] - 60f * density).roundToInt(), (tmp[1] + rw * tmp[3] * 1.35f).roundToInt())
+                            } else IntOffset(-9000, -9000)
+                        }
+                        .graphicsLayer { alpha = ((2000f - tmp[2]) / 900f).coerceIn(0f, 1f) }
+                        .width(120.dp),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    Text(
+                        n0.habit.title, color = if (n0.done) p.muted else p.ink, fontSize = 11.sp, maxLines = 2, lineHeight = 13.sp,
+                        textAlign = TextAlign.Center, fontWeight = FontWeight.Medium,
+                        modifier = Modifier.clip(CircleShape).background(p.bgTop.copy(alpha = 0.55f)).padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
         for (d in visibleDays) {
             key(d.date.toEpochDay()) {
+                val tmp = remember { FloatArray(4) }
                 val isToday = d.offset == 0
                 Box(
                     Modifier
                         .offset {
-                            val s = scaleAt(d.startY)
-                            if (s <= 0.05f) IntOffset(-9000, -9000)
-                            else IntOffset((sxWrap(pathX(d.startY), s) - 80f * density).roundToInt(), (sy(s) - 34f * density).roundToInt())
+                            val c = camS
+                            if (c.project(pathX(d.startY), pathY(d.startY) + 130f, d.startY, tmp)) IntOffset((tmp[0] - 80f * density).roundToInt(), (tmp[1] - 12f * density).roundToInt())
+                            else IntOffset(-9000, -9000)
                         }
-                        .graphicsLayer {
-                            val raw = scaleAt(d.startY)
-                            val k = raw.coerceIn(0.5f, 1.2f)
-                            scaleX = k; scaleY = k
-                            alpha = ((raw - 0.1f) * 3f).coerceIn(0f, 1f)
-                        }
+                        .graphicsLayer { alpha = ((2600f - tmp[2]) / 1000f).coerceIn(0f, 1f) * (if (tmp[2] < 130f) 0f else 1f) }
                         .width(160.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -514,31 +841,6 @@ fun RoadScreen(
                             .background(if (isToday) p.accent else p.bgTop.copy(alpha = 0.6f))
                             .padding(horizontal = 12.dp, vertical = 4.dp)
                     )
-                }
-            }
-        }
-
-        // задачи: дальние рисуем первыми, чтобы ближние их перекрывали
-        for (n in visibleNodes) {
-            key(n.key) {
-                val isSel = selected == n.key
-                Box(
-                    Modifier
-                        .offset {
-                            val s = scaleAt(n.wy)
-                            if (s <= 0f) IntOffset(-9000, -9000)
-                            else IntOffset((sxWrap(pathX(n.wy), s) - 60f * density).roundToInt(), (sy(s) - 42f * density).roundToInt())
-                        }
-                        .graphicsLayer {
-                            val raw = scaleAt(n.wy)
-                            val k = raw.coerceIn(0.3f, 1.7f) * zoom.coerceIn(0.8f, 1.3f)
-                            scaleX = k
-                            scaleY = k
-                            alpha = if (raw <= 0.1f) 0.15f else 0.4f + 0.6f * (raw * 1.4f).coerceIn(0f, 1f)
-                            transformOrigin = TransformOrigin(0.5f, 0.37f)
-                        }
-                ) {
-                    NodeView(n, isSel, p, phaseState, { scaleAt(n.wy) }) { onSelect(if (isSel) null else n.key) }
                 }
             }
         }
@@ -553,7 +855,7 @@ fun RoadScreen(
             Text(chipText, color = p.ink, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
         }
         IconButton(
-            onClick = { zoom = 1f; m.hasTarget = false; focusOnToday() },
+            onClick = { dist = 560f; focusOnToday(true) },
             modifier = Modifier.align(Alignment.TopEnd).padding(top = 2.dp, end = 12.dp)
         ) { Icon(Icons.Default.MyLocation, "К сегодняшнему дню", tint = p.accent) }
 
@@ -606,165 +908,6 @@ fun RoadScreen(
                     }
                 }
             }
-        }
-    }
-}
-
-/** Задача на пути: маячок, который при отметке превращается в свою планету. */
-@Composable
-private fun NodeView(node: Node, selected: Boolean, p: Palette, phase: State<Float>, scaleOf: () -> Float, onClick: () -> Unit) {
-    val done = node.done
-    val spawn = remember { Animatable(if (done) 1f else 0f) }
-    val burst = remember { Animatable(0f) }
-    var prev by remember { mutableStateOf(done) }
-    LaunchedEffect(done) {
-        if (done && !prev) {
-            burst.snapTo(0f)
-            launch { burst.animateTo(1f, tween(1000, easing = FastOutSlowInEasing)) }
-            spawn.animateTo(1f, spring(dampingRatio = 0.4f, stiffness = 140f))
-        } else if (!done) {
-            spawn.animateTo(0f, tween(260))
-        }
-        prev = done
-    }
-    val spec = remember(node.key) { specFor(node.habit.id * 100003L + node.day.toEpochDay()) }
-    val beacon = p.planetTodo ?: p.accent
-    val glow = p.planetDone ?: lerp(spec.c3, spec.c1, 0.4f)
-    Column(
-        Modifier.width(120.dp)
-            .graphicsLayer { translationY = sin(phase.value * TAU * 2f + node.pos * 1.7f) * 3f * density }
-            .bounceClick(onClick),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Box(Modifier.size(84.dp), contentAlignment = Alignment.Center) {
-            Canvas(Modifier.fillMaxSize()) {
-                val ph = phase.value
-                val c = Offset(size.width / 2f, size.height / 2f)
-                val box = size.minDimension
-                val sp = spawn.value
-                if (sp < 0.98f) drawBeacon(c, box * 0.14f, node.kind, beacon, ph, 1f - sp, node.pos)
-                if (sp > 0.02f) {
-                    val r = box * spec.radius * sp
-                    drawOval(Color.Black.copy(alpha = 0.3f * sp), topLeft = Offset(c.x - r * 0.9f, c.y + r * 1.2f), size = Size(r * 1.8f, r * 0.45f))
-                    drawPlanet(c, r, spec, ph, glow)
-                }
-                val b = burst.value
-                if (b > 0f && b < 1f) {
-                    drawCircle(glow.copy(alpha = (1f - b) * 0.7f), radius = box * (0.2f + 0.55f * b), center = c, style = Stroke(2.2f * density))
-                    for (k in 0 until 8) {
-                        val ang = (k * 45f + 10f) * PI.toFloat() / 180f
-                        val dist = box * (0.28f + 0.5f * b)
-                        drawStar(Offset(c.x + cos(ang) * dist, c.y + sin(ang) * dist), 4.5f * density * (1f - 0.5f * b), 1f - b, glow)
-                    }
-                }
-                if (selected) drawCircle(p.ink.copy(alpha = 0.85f), radius = box * 0.4f, center = c, style = Stroke(1.4f * density))
-            }
-            if (!done && node.habit.icon.isNotEmpty()) HabitAvatar(node.habit, p, 26.dp)
-        }
-        Text(
-            node.habit.title, color = if (done) p.muted else p.ink, fontSize = 11.sp, maxLines = 2, lineHeight = 13.sp,
-            textAlign = TextAlign.Center, fontWeight = FontWeight.Medium,
-            modifier = Modifier
-                .graphicsLayer { alpha = ((scaleOf() - 0.4f) * 4f).coerceIn(0f, 1f) }
-                .background(p.bgTop.copy(alpha = 0.55f), RoundedCornerShape(8.dp)).padding(horizontal = 6.dp, vertical = 2.dp)
-        )
-    }
-}
-
-private fun DrawScope.drawSpace(stars: List<Star>, camX: Float, camY: Float, phase: Float, p: Palette, w: Float, h: Float, density: Float) {
-    // туманности: большие мягкие облака с параллаксом
-    val nebula = p.bgPlanet ?: p.accent
-    val n1 = Offset(w * (0.78f - camX * 0.00012f), h * (0.22f + camY * 0.00004f))
-    drawCircle(Brush.radialGradient(listOf(nebula.copy(alpha = 0.18f), Color.Transparent), center = n1, radius = w * 0.65f), radius = w * 0.65f, center = n1)
-    val n2 = Offset(w * (0.12f - camX * 0.0002f), h * (0.5f + camY * 0.00007f))
-    drawCircle(Brush.radialGradient(listOf(lerp(nebula, Color(0xFFB03F90), 0.5f).copy(alpha = 0.1f), Color.Transparent), center = n2, radius = w * 0.55f), radius = w * 0.55f, center = n2)
-    // свечение у горизонта
-    drawRect(Brush.verticalGradient(listOf(Color.Transparent, nebula.copy(alpha = 0.09f), Color.Transparent), startY = h * 0.05f, endY = h * 0.32f), topLeft = Offset(0f, h * 0.05f), size = Size(w, h * 0.27f))
-    val tint = p.stars ?: Color.White
-    for (s in stars) {
-        var x = (s.x - camX * 0.00018f * s.layer) % 1f
-        var y = (s.y + camY * 0.00008f * s.layer) % 1f
-        if (x < 0f) x += 1f
-        if (y < 0f) y += 1f
-        val tw = 0.5f + 0.5f * abs(sin(TAU * (phase * 2f + s.tw)))
-        val c = Offset(x * w, y * h * 0.85f)
-        if (s.size > 0.9f) drawStar(c, (3f + s.size * 3f) * density, 0.4f + 0.5f * tw, tint)
-        else drawCircle(tint.copy(alpha = (0.18f + 0.5f * s.layer) * (0.5f + 0.5f * tw)), radius = (0.5f + s.size * 1.1f) * density, center = c)
-    }
-    // комета раз в несколько секунд
-    val t = (phase * 2f) % 1f
-    if (t in 0.6f..0.74f) {
-        val u = (t - 0.6f) / 0.14f
-        val head = Offset(w * (0.95f - 0.65f * u), h * (0.08f + 0.28f * u))
-        val tail = Offset(head.x + w * 0.2f, head.y - h * 0.05f)
-        drawLine(Brush.linearGradient(listOf(tint.copy(alpha = 0.9f * (1f - u)), Color.Transparent), start = head, end = tail), head, tail, strokeWidth = 2f * density, cap = StrokeCap.Round)
-        drawCircle(tint.copy(alpha = 1f - u), radius = 2.2f * density, center = head)
-    }
-}
-
-/** Лёгкая «пыль» на плоскости: точки сетки уходят к горизонту и показывают глубину и замыкание мира. */
-private fun DrawScope.drawFloor(
-    p: Palette, camX: Float, camY: Float, scaleAt: (Float) -> Float, sxRaw: (Float, Float) -> Float, sy: (Float) -> Float,
-    w: Float, h: Float, zoom: Float, density: Float
-) {
-    val g = 160f
-    val tint = p.stars ?: Color.White
-    val horizon = h * 0.13f
-    val span = h * 0.57f
-    var wy = floor((camY - CAM_K * 0.7f) / g) * g
-    val stop = camY + 2400f
-    while (wy < stop) {
-        val s = scaleAt(wy)
-        if (s > 0.06f) {
-            val y = sy(s)
-            val depth = ((y - horizon) / span).coerceIn(0f, 1f)
-            val hw = (w / 2f) / (s * zoom) + g
-            val c0 = floor((camX - hw) / g).toInt()
-            val c1 = ceil((camX + hw) / g).toInt()
-            val stepCols = (c1 - c0) / 48 + 1
-            val stagger = if ((floor(wy / g).toInt() and 1) == 0) 0f else g / 2f
-            var col = c0
-            while (col <= c1) {
-                val x = sxRaw(col * g + stagger, s)
-                drawCircle(tint.copy(alpha = 0.2f * depth), radius = (0.6f + 1.3f * depth) * density, center = Offset(x, y))
-                col += stepCols
-            }
-        }
-        wy += g
-    }
-}
-
-/** Путь из светящихся точек от задачи к задаче. Пройденные участки горят, впереди тусклее. */
-private fun DrawScope.drawTrail(
-    p: Palette, stops: List<Stop>, camY: Float, scaleAt: (Float) -> Float, sxw: (Float, Float) -> Float, sy: (Float) -> Float,
-    h: Float, density: Float, ph: Float, animated: Boolean
-) {
-    val col = p.road ?: p.accent
-    val lo = camY - CAM_K * 0.78f
-    val hi = camY + FAR
-    val horizon = h * 0.13f
-    val span = h * 0.57f
-    for (i in 0 until stops.size - 1) {
-        val a = stops[i]
-        val b = stops[i + 1]
-        if (b.wy < lo || a.wy > hi) continue
-        var t = a.wy + 22f
-        while (t < b.wy - 22f) {
-            if (t > hi) break
-            if (t >= lo) {
-                val s = scaleAt(t)
-                if (s > 0.04f) {
-                    val x = sxw(pathX(t), s)
-                    val y = sy(s)
-                    val depth = ((y - horizon) / span).coerceIn(0f, 1f)
-                    val flow = if (animated && a.lit) 0.75f + 0.25f * sin(TAU * (ph * 3f - t / 200f)) else 1f
-                    val al = (if (a.lit) 0.9f else 0.3f) * (0.2f + 0.8f * depth) * flow
-                    val r = (1.2f + 2.6f * depth) * density
-                    if (a.lit) drawCircle(col.copy(alpha = al * 0.18f), radius = r * 3f, center = Offset(x, y))
-                    drawCircle(col.copy(alpha = al), radius = r, center = Offset(x, y))
-                }
-            }
-            t += 34f
         }
     }
 }

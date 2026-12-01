@@ -60,6 +60,7 @@ class SettingsActions(
     val onNotify: (Boolean) -> Unit, val onRequestPermission: () -> Unit, val onExactAlarms: () -> Unit, val onTestNotification: () -> Unit,
     val onExport: () -> Unit, val onImport: () -> Unit,
     val onPickBg: () -> Unit = {}, val onClearBg: () -> Unit = {}, val onBgDim: (Float) -> Unit = {},
+    val onBattery: () -> Unit = {}, val onAppSettings: () -> Unit = {},
     val onDevOn: () -> Unit = {}, val onDevColor: (String, Int?) -> Unit = { _, _ -> }, val onDevReset: () -> Unit = {}, val onDevOff: () -> Unit = {}
 )
 
@@ -178,6 +179,16 @@ fun SettingsScreen(s: SettingsState, a: SettingsActions, p: Palette) {
                 TextButton(onClick = a.onExactAlarms) { Text("Включить точные напоминания", color = p.accent) }
             }
             if (s.notify && s.notifGranted) TextButton(onClick = a.onTestNotification) { Text("Проверить уведомление", color = p.accent) }
+            if (s.notify) {
+                Text(
+                    "Если напоминания приходят поздно или не приходят, телефон усыпляет приложение. Сними ограничение батареи и включи автозапуск (на Xiaomi: «Автозапуск» и «Нет ограничений»).",
+                    color = p.muted, fontSize = 12.sp, lineHeight = 17.sp, modifier = Modifier.padding(top = 6.dp)
+                )
+                Row {
+                    TextButton(onClick = a.onBattery) { Text("Батарея", color = p.accent) }
+                    TextButton(onClick = a.onAppSettings) { Text("Настройки приложения", color = p.accent) }
+                }
+            }
         }
         Panel(p) {
             SectionLabel("Резервная копия", p)
@@ -220,7 +231,7 @@ fun SettingsScreen(s: SettingsState, a: SettingsActions, p: Palette) {
         Panel(p) {
             SectionLabel("О приложении", p)
             Text(
-                "SoftTrack 1.3.3", color = p.ink, fontSize = 15.sp, fontWeight = FontWeight.Medium,
+                "SoftTrack 1.3.4", color = p.ink, fontSize = 15.sp, fontWeight = FontWeight.Medium,
                 modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable {
                     if (!s.devOn) {
                         versionTaps++

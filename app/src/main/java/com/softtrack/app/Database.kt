@@ -9,7 +9,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
 
-private const val HCOLS = "id,title,category,kind,note,favorite,archived,weekly_goal,reminders_on,created_day,icon"
+private const val HCOLS = "id,title,category,kind,note,favorite,archived,weekly_goal,reminders_on,created_day,icon,daily_limit"
 
 fun parseDay(s: String?): LocalDate = try { LocalDate.parse(s) } catch (e: Exception) { LocalDate.now() }
 
@@ -17,7 +17,7 @@ fun parseDay(s: String?): LocalDate = try { LocalDate.parse(s) } catch (e: Excep
  * softtrack.db. Версия 1 -> 2: новые колонки habits, таблицы habit_rules и day_notes.
  * База не пересоздаётся: старые привычки и история переносятся миграцией.
  */
-class HabitDb private constructor(context: Context) : SQLiteOpenHelper(context, "softtrack.db", null, 3) {
+class HabitDb private constructor(context: Context) : SQLiteOpenHelper(context, "softtrack.db", null, 4) {
     companion object {
         @Volatile private var inst: HabitDb? = null
         fun get(ctx: Context): HabitDb = inst ?: synchronized(this) {
@@ -26,8 +26,8 @@ class HabitDb private constructor(context: Context) : SQLiteOpenHelper(context, 
     }
 
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE habits(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,category TEXT NOT NULL,kind TEXT NOT NULL,schedule TEXT NOT NULL,note TEXT NOT NULL,favorite INTEGER NOT NULL DEFAULT 0,archived INTEGER NOT NULL DEFAULT 0,weekly_goal INTEGER NOT NULL DEFAULT 0,reminders_on INTEGER NOT NULL DEFAULT 1,created_day TEXT NOT NULL DEFAULT '',icon TEXT NOT NULL DEFAULT '')")
-        db.execSQL("CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,habit_id INTEGER NOT NULL,day TEXT NOT NULL,status INTEGER NOT NULL,UNIQUE(habit_id,day))")
+        db.execSQL("CREATE TABLE habits(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,category TEXT NOT NULL,kind TEXT NOT NULL,schedule TEXT NOT NULL,note TEXT NOT NULL,favorite INTEGER NOT NULL DEFAULT 0,archived INTEGER NOT NULL DEFAULT 0,weekly_goal INTEGER NOT NULL DEFAULT 0,reminders_on INTEGER NOT NULL DEFAULT 1,created_day TEXT NOT NULL DEFAULT '',icon TEXT NOT NULL DEFAULT '',daily_limit INTEGER NOT NULL DEFAULT 0)")
+        db.execSQL("CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,habit_id INTEGER NOT NULL,day TEXT NOT NULL,status INTEGER NOT NULL,cnt INTEGER NOT NULL DEFAULT 0,UNIQUE(habit_id,day))")
         createExtras(db)
     }
 
@@ -53,6 +53,10 @@ class HabitDb private constructor(context: Context) : SQLiteOpenHelper(context, 
         }
         if (oldVersion < 3) {
             db.execSQL("ALTER TABLE habits ADD COLUMN icon TEXT NOT NULL DEFAULT ''")
+        }
+        if (oldVersion < 4) {
+            db.execSQL("ALTER TABLE habits ADD COLUMN daily_limit INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE entries ADD COLUMN cnt INTEGER NOT NULL DEFAULT 0")
         }
     }
 
@@ -89,13 +93,13 @@ class HabitDb private constructor(context: Context) : SQLiteOpenHelper(context, 
             put("schedule", legacySchedule); put("note", h.note)
             put("favorite", if (h.favorite) 1 else 0); put("archived", if (h.archived) 1 else 0)
             put("weekly_goal", h.weeklyGoal); put("reminders_on", if (h.remindersOn) 1 else 0)
-            put("created_day", h.createdDay.toString()); put("icon", h.icon)
+            put("created_day", h.createdDay.toString()); put("icon", h.icon); put("daily_limit", h.dailyLimit)
         })
 
     private fun readHabit(c: Cursor) = Habit(
         id = c.getLong(0), title = c.getString(1), category = c.getString(2), kind = c.getString(3), note = c.getString(4),
         favorite = c.getInt(5) == 1, archived = c.getInt(6) == 1, weeklyGoal = c.getInt(7),
-        remindersOn = c.getInt(8) == 1, createdDay = parseDay(c.getString(9)), icon = c.getString(10) ?: ""
+        remindersOn = c.getInt(8) == 1, createdDay = parseDay(c.getString(9)), icon = c.getString(10) ?: "", dailyLimit = c.getInt(11)
     )
 
     // ---------- чтение ----------
@@ -119,7 +123,11 @@ class HabitDb private constructor(context: Context) : SQLiteOpenHelper(context, 
         db.rawQuery("SELECT habit_id,day,text FROM day_notes", null).use { c ->
             while (c.moveToNext()) notes.getOrPut(c.getLong(0)) { HashMap() }[parseDay(c.getString(1))] = c.getString(2)
         }
-        return Snapshot(habits, rules, entries, notes)
+        val counts = HashMap<Long, MutableMap<LocalDate, Int>>()
+        db.rawQuery("SELECT habit_id,day,cnt FROM entries WHERE cnt > 0", null).use { c ->
+            while (c.moveToNext()) counts.getOrPut(c.getLong(0)) { HashMap() }[parseDay(c.getString(1))] = c.getInt(2)
+        }
+        return Snapshot(habits, rules, entries, notes, counts)
     }
 
     // ---------- запись ----------
@@ -137,7 +145,7 @@ class HabitDb private constructor(context: Context) : SQLiteOpenHelper(context, 
                 db.update("habits", ContentValues().apply {
                     put("title", h.title); put("category", h.category); put("kind", h.kind); put("schedule", legacy)
                     put("note", h.note); put("favorite", if (h.favorite) 1 else 0)
-                    put("weekly_goal", h.weeklyGoal); put("reminders_on", if (h.remindersOn) 1 else 0); put("icon", h.icon)
+                    put("weekly_goal", h.weeklyGoal); put("reminders_on", if (h.remindersOn) 1 else 0); put("icon", h.icon); put("daily_limit", h.dailyLimit)
                 }, "id=?", arrayOf(id.toString()))
             }
             if (!h.archived) applyRules(db, id, inputs, today)
@@ -219,6 +227,18 @@ class HabitDb private constructor(context: Context) : SQLiteOpenHelper(context, 
         }
     }
 
+    /** Счётчик вредной привычки: статус считается сам (в пределах лимита — 1, сверх лимита — -1). */
+    fun setCount(id: Long, day: String, count: Int, limit: Int) {
+        val db = writableDatabase
+        if (count <= 0) {
+            db.delete("entries", "habit_id=? AND day=?", arrayOf(id.toString(), day))
+        } else {
+            db.insertWithOnConflict("entries", null, ContentValues().apply {
+                put("habit_id", id); put("day", day); put("status", if (limit > 0 && count > limit) -1 else 1); put("cnt", count)
+            }, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
+
     fun setNote(id: Long, day: String, text: String) {
         val db = writableDatabase
         if (text.isBlank()) {
@@ -244,15 +264,15 @@ class HabitDb private constructor(context: Context) : SQLiteOpenHelper(context, 
                 .put("schedule", if (s.lastRuleInputs(h).map { it.dow }.distinct().size == 7) "daily" else "weekly")
                 .put("note", h.note).put("favorite", h.favorite).put("archived", h.archived)
                 .put("weeklyGoal", h.weeklyGoal).put("remindersOn", h.remindersOn).put("createdDay", h.createdDay.toString())
-                .put("icon", if (h.icon.startsWith("photo")) "" else h.icon))
+                .put("icon", if (h.icon.startsWith("photo")) "" else h.icon).put("dailyLimit", h.dailyLimit))
             s.rulesOf(h.id).forEach { r ->
                 rs.put(JSONObject().put("habitId", r.habitId).put("dow", r.dow).put("minutes", r.minutes)
                     .put("from", r.from.toString()).put("to", r.to?.toString() ?: JSONObject.NULL))
             }
             s.notesOf(h).forEach { (d, t) -> ns.put(JSONObject().put("habitId", h.id).put("day", d.toString()).put("text", t)) }
         }
-        readableDatabase.rawQuery("SELECT habit_id,day,status FROM entries ORDER BY day", null).use { c ->
-            while (c.moveToNext()) es.put(JSONObject().put("habitId", c.getLong(0)).put("day", c.getString(1)).put("status", c.getInt(2)))
+        readableDatabase.rawQuery("SELECT habit_id,day,status,cnt FROM entries ORDER BY day", null).use { c ->
+            while (c.moveToNext()) es.put(JSONObject().put("habitId", c.getLong(0)).put("day", c.getString(1)).put("status", c.getInt(2)).put("count", c.getInt(3)))
         }
         return JSONObject().put("format", "softtrack-backup").put("version", 2).put("exportedAt", System.currentTimeMillis())
             .put("habits", hs).put("rules", rs).put("entries", es).put("notes", ns).toString(2)
@@ -300,7 +320,7 @@ class HabitDb private constructor(context: Context) : SQLiteOpenHelper(context, 
                     title = x.getString("title"), category = x.optString("category", "Мои привычки"), kind = kind,
                     note = x.optString("note", ""), favorite = x.optBoolean("favorite", false), archived = x.optBoolean("archived", false),
                     weeklyGoal = weekly, remindersOn = x.optBoolean("remindersOn", true), createdDay = created,
-                    icon = x.optString("icon", "")
+                    icon = x.optString("icon", ""), dailyLimit = x.optInt("dailyLimit", 0)
                 )
                 val newId = insertHabitRow(db, h, schedule)
                 ids[oldId] = newId
@@ -316,7 +336,7 @@ class HabitDb private constructor(context: Context) : SQLiteOpenHelper(context, 
                 val x = es.getJSONObject(i)
                 val newId = ids[x.optLong("habitId")] ?: continue
                 db.insertWithOnConflict("entries", null, ContentValues().apply {
-                    put("habit_id", newId); put("day", x.getString("day")); put("status", x.getInt("status"))
+                    put("habit_id", newId); put("day", x.getString("day")); put("status", x.getInt("status")); put("cnt", x.optInt("count", 0))
                 }, SQLiteDatabase.CONFLICT_REPLACE)
             }
             for (i in 0 until ns.length()) {

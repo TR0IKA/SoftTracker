@@ -35,9 +35,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /** Готовая привычка с расписанием. dow: 1 = Пн … 7 = Вс, minutes: -1 = без напоминания. */
-data class HabitTemplate(val title: String, val category: String, val days: List<Int>, val minutes: Int = -1, val goal: Int = 0)
+data class HabitTemplate(
+    val title: String, val category: String, val days: List<Int>, val minutes: Int = -1, val goal: Int = 0,
+    val bad: Boolean = false, val limit: Int = 0, val icon: String = ""
+)
 
 private val allDays = (1..7).toList()
+
+private fun bad(title: String, limit: Int, icon: String) = HabitTemplate(title, "Вредные привычки", allDays, -1, 0, true, limit, icon)
 
 val habitTemplates: List<HabitTemplate> = listOf(
     HabitTemplate("Умыться утром", "Уход за собой", allDays, 7 * 60 + 30),
@@ -55,10 +60,26 @@ val habitTemplates: List<HabitTemplate> = listOf(
     HabitTemplate("Перерывы при долгом сидении", "Спорт и осанка", allDays),
     HabitTemplate("Следить за чистотой волос", "Волосы и гигиена", allDays),
     HabitTemplate("Поддерживать ногти в порядке", "Волосы и гигиена", listOf(7), 19 * 60),
-    HabitTemplate("Подготовить одежду", "Стиль и внешний вид", allDays, 21 * 60 + 30)
+    HabitTemplate("Подготовить одежду", "Стиль и внешний вид", allDays, 21 * 60 + 30),
+    bad("Сигареты", 5, "🚬"),
+    bad("Вейп", 10, "💨"),
+    bad("Энергетики", 1, "🥤"),
+    bad("Кофе", 3, "☕"),
+    bad("Сладкое", 2, "🍬"),
+    bad("Фастфуд", 1, "🍔"),
+    bad("Чипсы и снеки", 2, "🍟"),
+    bad("Алкоголь", 1, "🍺"),
+    bad("Бесконечная лента", 5, "📱"),
+    bad("Игры допоздна", 2, "🎮"),
+    bad("Грызть ногти", 3, "😬"),
+    bad("Импульсивные покупки", 1, "💸"),
+    bad("Ругаться матом", 5, "🤬"),
+    bad("Ночной перекус", 1, "🌙"),
+    bad("Откладывать на потом", 3, "⏳")
 )
 
 private fun HabitTemplate.label(): String {
+    if (bad) return if (limit > 0) "Максимум $limit в день" else "Без лимита"
     val base = scheduleText(days.map { RuleInput(it, minutes) })
     return if (minutes >= 0) "$base · ${fmtTime(minutes)}" else base
 }
