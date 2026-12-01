@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -15,7 +17,7 @@ android {
             val out = project.layout.buildDirectory.file("softtrack.jks").get().asFile
             if (src.exists()) {
                 out.parentFile.mkdirs()
-                out.writeBytes(java.util.Base64.getDecoder().decode(src.readText().trim()))
+                out.writeBytes(Base64.getDecoder().decode(src.readText().trim()))
                 storeFile = out
                 storePassword = "x1oMObZv0s7KZld894ra"
                 keyAlias = "softtrack"
