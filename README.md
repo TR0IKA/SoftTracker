@@ -1,4 +1,4 @@
-# SoftTrack 1.3.2
+# SoftTrack
 
 Android-трекер привычек: Kotlin, Jetpack Compose, Material 3, SQLite.
 
